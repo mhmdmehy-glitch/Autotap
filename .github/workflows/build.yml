@@ -35,11 +35,17 @@ jobs:
           android {
               namespace 'com.mohamed.autotap'
               compileSdk 34
+              signingConfigs {
+                  debug {
+                      def fixed = rootProject.file('fixed.keystore')
+                      if (fixed.exists()) storeFile fixed
+                  }
+              }
               defaultConfig {
                   applicationId 'com.mohamed.autotap'
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
+                  versionCode ${{ github.run_number }}
                   versionName '1.0'
               }
           }
@@ -197,7 +203,15 @@ jobs:
               }
 
               private boolean same(CharSequence text, String word) {
-                  return text != null && text.toString().trim().equalsIgnoreCase(word);
+                  if (text == null) return false;
+                  String t = text.toString().trim();
+                  if (!word.endsWith("*")) return t.equalsIgnoreCase(word);
+                  // "Always*" = any button that starts with this word
+                  String start = word.substring(0, word.length() - 1).trim().toLowerCase(java.util.Locale.ROOT);
+                  String low = t.toLowerCase(java.util.Locale.ROOT);
+                  // short labels only, and never a button that refuses
+                  return !start.isEmpty() && low.startsWith(start) && low.length() <= 60
+                          && !low.matches("(?s).*\\b(deny|ask|block|reject|never)\\b.*");
               }
 
               private boolean tap(AccessibilityNodeInfo node) {
@@ -280,7 +294,7 @@ jobs:
 
                   addLabel(layout, "الكلمات: كل كلمة في سطر، واللي فوق ليها الأولوية");
                   final EditText words = new EditText(this);
-                  words.setText(p.getString("words", "Always allow\nAllow\nCreate\nReview"));
+                  words.setText(p.getString("words", "Always*\nAllow\nCreate\nReview"));
                   words.setMinLines(4);
                   layout.addView(words);
 
@@ -342,6 +356,17 @@ jobs:
               }
           }
           EOF
+
+      - name: Signing key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            echo "$SIGNING_KEY" | tr -d ' \r\n' | base64 -d > fixed.keystore
+            keytool -list -keystore fixed.keystore -storepass android
+          else
+            echo "::warning::SIGNING_KEY is not set, using a temporary key"
+          fi
 
       - name: Build
         run: gradle :app:assembleDebug --no-daemon
