@@ -38,6 +38,10 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
               <application android:label="مراجع الفيديو" android:icon="@drawable/icon" android:allowBackup="false"
                   android:supportsRtl="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
@@ -53,6 +57,7 @@ jobs:
                           <data android:mimeType="text/plain" />
                       </intent-filter>
                   </activity>
+                  <service android:name=".WorkService" android:exported="false" android:foregroundServiceType="dataSync" />
               </application>
           </manifest>
           END_OF_FILE
@@ -78,7 +83,8 @@ jobs:
             let t=`${o.name} — ${o.w}×${o.h} — ${mmss(o.duration)}\nبصمة: ${o.hash.slice(0,12)}`;
             if(old.some(x=>x.hash==o.hash))t+='\n⚠️ نفس الملف ده اتراجع قبل كده (شوف السجل)';
             else if(old.length)t+='\n⚠️ نفس الاسم بس نسخة مختلفة: الحكم القديم ما يسريش';
-            $('info').textContent=t;$('info').style.whiteSpace='pre-line';status('');render()};
+            $('info').textContent=t;$('info').style.whiteSpace='pre-line';status('');render();
+            const r=Native.saved(o.hash);if(r&&!S.ai)onAI(r)};
           window.onLink=u=>{V={link:u,name:u,hash:'link:'+u};last=null;S=fresh();vid.removeAttribute('src');vid.load();$('player').hidden=true;
             $('info').textContent='لينك يوتيوب: ينفع فحص سريع بس. الـPASS محتاج تفتح ملف النسخة نفسه.';render()};
           window.pauseVideo=()=>vid.pause();
@@ -256,7 +262,8 @@ jobs:
                       @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) { return true; }
                   });
                   web.addJavascriptInterface(new Bridge(), "Native");
-                  pending = getIntent();
+                  pending = b == null ? getIntent() : null;
+                  if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(new String[] { "android.permission.POST_NOTIFICATIONS" }, 2);
                   setContentView(web);
                   web.loadUrl("file:///android_asset/index.html");
               }
@@ -498,9 +505,13 @@ jobs:
                   final double d = duration;
                   if (f == null && yt == null) { js("onError", "اختار فيديو الأول"); return; }
                   if (!begin()) return;
+                  final Context app = getApplicationContext();
+                  prefs.edit().remove("result_" + tag).apply();
+                  try { app.startForegroundService(new Intent(app, WorkService.class)); } catch (Exception ignored) { }
                   new Thread(new Runnable() {
                       @Override public void run() {
                           String name = null;
+                          String end = "الفحص فشل، افتح التطبيق وجرّب تاني";
                           try {
                               String uri = yt;
                               if (f != null) {
@@ -519,7 +530,10 @@ jobs:
                               boolean fast = d > 0 && d <= 180;
                               String out;
                               out = retry(model, uri, mt, prompt, fast);
-                              js("onAI", new JSONObject().put("tag", tag).put("text", out).toString());
+                              String result = new JSONObject().put("tag", tag).put("text", out).toString();
+                              prefs.edit().putString("result_" + tag, result).apply();
+                              end = "الفحص خلص، افتح وشوف العيوب";
+                              js("onAI", result);
                           } catch (Exception e) { js("onError", "الفحص فشل: " + e.getMessage()); }
                           finally {
                               if (name != null) try {
@@ -528,6 +542,7 @@ jobs:
                                   c.getResponseCode();
                               } catch (Exception ignored) { }
                               busy = false;
+                              try { app.startService(new Intent(app, WorkService.class).putExtra("end", end)); } catch (Exception ignored) { }
                           }
                       }
                   }).start();
@@ -539,6 +554,7 @@ jobs:
                           @Override public void run() { Intent i = pending; pending = null; handle(i); }
                       });
                   }
+                  @JavascriptInterface public String saved(String tag) { return prefs.getString("result_" + tag, ""); }
                   @JavascriptInterface public void pick() {
                       Intent i = new Intent(Intent.ACTION_GET_CONTENT).setType("video/*").addCategory(Intent.CATEGORY_OPENABLE);
                       startActivityForResult(i, 1);
@@ -554,6 +570,51 @@ jobs:
                       startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t), "مشاركة التقرير"));
                   }
               }
+          }
+          END_OF_FILE
+          mkdir -p app/src/main/java/com/mohamed/videocheck
+          cat > app/src/main/java/com/mohamed/videocheck/WorkService.java <<'END_OF_FILE'
+          package com.mohamed.videocheck;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.*;
+
+          /** Keeps the process and CPU alive while a video is being checked. */
+          public class WorkService extends Service {
+              private PowerManager.WakeLock lock;
+
+              @Override public int onStartCommand(Intent i, int flags, int id) {
+                  NotificationManager n = getSystemService(NotificationManager.class);
+                  n.createNotificationChannel(new NotificationChannel("work", "الفحص شغال", NotificationManager.IMPORTANCE_LOW));
+                  n.createNotificationChannel(new NotificationChannel("done", "نتيجة الفحص", NotificationManager.IMPORTANCE_HIGH));
+                  Notification working = note("work", "بيفحص الفيديو…").setOngoing(true).build();
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, working, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                  else startForeground(1, working);
+                  String end = i == null ? null : i.getStringExtra("end");
+                  if (end != null) {
+                      n.notify(2, note("done", end).setAutoCancel(true).build());
+                      stopSelf();
+                  } else if (lock == null) {
+                      lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "videocheck:work");
+                      lock.acquire(30 * 60 * 1000L);
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              private Notification.Builder note(String channel, String text) {
+                  PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Builder(this, channel).setSmallIcon(android.R.drawable.ic_media_play)
+                          .setContentTitle("مراجع الفيديو").setContentText(text).setContentIntent(open);
+              }
+
+              @Override public void onDestroy() {
+                  if (lock != null && lock.isHeld()) lock.release();
+                  super.onDestroy();
+              }
+
+              @Override public IBinder onBind(Intent i) { return null; }
           }
           END_OF_FILE
           mkdir -p app/src/main/res/drawable
