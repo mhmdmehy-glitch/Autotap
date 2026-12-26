@@ -45,8 +45,8 @@ jobs:
                   applicationId 'com.mohamed.autotap'
                   minSdk 26
                   targetSdk 34
-                  versionCode ${{ github.run_number }}
-                  versionName '1.0'
+                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
+                  versionName '2.0'
               }
           }
           EOF
@@ -60,7 +60,7 @@ jobs:
                   </intent>
               </queries>
               <application android:label="Auto Tap" android:icon="@drawable/icon" android:allowBackup="false"
-                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -89,7 +89,7 @@ jobs:
 
           cat > app/src/main/res/drawable/icon_bg.xml <<'EOF'
           <shape xmlns:android="http://schemas.android.com/apk/res/android">
-              <solid android:color="#1565C0" />
+              <gradient android:startColor="#4F46E5" android:endColor="#9333EA" android:angle="315" />
           </shape>
           EOF
 
@@ -107,12 +107,12 @@ jobs:
 
           cat > app/src/main/res/xml/service.xml <<'EOF'
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeViewScrolled"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:accessibilityFlags="flagDefault"
               android:canRetrieveWindowContent="true"
               android:canPerformGestures="true"
-              android:notificationTimeout="50" />
+              android:notificationTimeout="0" />
           EOF
 
           cat > app/src/main/java/com/mohamed/autotap/TapService.java <<'EOF'
@@ -123,30 +123,55 @@ jobs:
           import android.content.SharedPreferences;
           import android.graphics.Path;
           import android.graphics.Rect;
+          import android.os.Build;
           import android.os.Handler;
           import android.os.Looper;
+          import android.os.SystemClock;
           import android.view.accessibility.AccessibilityEvent;
           import android.view.accessibility.AccessibilityNodeInfo;
           import java.util.ArrayList;
+          import java.util.HashMap;
           import java.util.HashSet;
+          import java.util.LinkedHashMap;
           import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
           import java.util.Set;
 
           public class TapService extends AccessibilityService {
+              static final String TOP = "Always allowed for this recipient";
+
+              // adds the new top priority line once, keeping the user's own lines
+              static String words(SharedPreferences p) {
+                  String words = p.getString("words", "Always*\nAllow\nCreate\nReview");
+                  if (!p.getBoolean("v2", false)) {
+                      if (!words.toLowerCase(Locale.ROOT).contains(TOP.toLowerCase(Locale.ROOT))) {
+                          words = TOP + "\n" + words;
+                      }
+                      p.edit().putString("words", words).putBoolean("v2", true).apply();
+                  }
+                  return words;
+              }
+
               private final Handler handler = new Handler(Looper.getMainLooper());
+              // key -> {time of last tap, number of tries}
+              private final Map<String, long[]> tried = new HashMap<String, long[]>();
+              private long lastScan = 0;
               private long lastTap = 0;
-              private String lastKey = "";
+              private boolean watching = false;
 
               private final Runnable scan = new Runnable() {
                   @Override public void run() {
+                      handler.removeCallbacks(this);
+                      lastScan = SystemClock.uptimeMillis();
+                      watching = false;
                       scanScreen();
-                      // keep looking, even if the app sends no new events
-                      handler.postDelayed(this, 400);
+                      // fast inside chosen apps, slow everywhere else to save battery
+                      handler.postDelayed(this, watching ? 100 : 500);
                   }
               };
 
               @Override protected void onServiceConnected() {
-                  handler.removeCallbacks(scan);
                   handler.post(scan);
               }
 
@@ -155,23 +180,32 @@ jobs:
                   super.onDestroy();
               }
 
-              @Override public void onAccessibilityEvent(AccessibilityEvent event) { }
+              // react as soon as the screen changes
+              @Override public void onAccessibilityEvent(AccessibilityEvent event) {
+                  long wait = Math.max(0, lastScan + 30 - SystemClock.uptimeMillis());
+                  handler.removeCallbacks(scan);
+                  handler.postDelayed(scan, wait);
+              }
 
               @Override public void onInterrupt() { }
 
               private void scanScreen() {
                   SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
                   if (!p.getBoolean("on", false)) return;
-                  if (System.currentTimeMillis() - lastTap < 700) return;
-                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  AccessibilityNodeInfo root = Build.VERSION.SDK_INT >= 33
+                          ? getRootInActiveWindow(AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST)
+                          : getRootInActiveWindow();
                   if (root == null || root.getPackageName() == null) return;
                   Set<String> apps = p.getStringSet("apps", new HashSet<String>());
                   if (!apps.contains(root.getPackageName().toString())) return;
+                  watching = true;
 
                   List<AccessibilityNodeInfo> nodes = new ArrayList<AccessibilityNodeInfo>();
                   collect(root, nodes);
+
                   // order of the lines = priority
-                  for (String line : p.getString("words", "").split("\n")) {
+                  Map<String, AccessibilityNodeInfo> found = new LinkedHashMap<String, AccessibilityNodeInfo>();
+                  for (String line : words(p).split("\n")) {
                       String word = line.trim();
                       if (word.isEmpty()) continue;
                       for (AccessibilityNodeInfo node : nodes) {
@@ -179,15 +213,26 @@ jobs:
                           Rect at = new Rect();
                           node.getBoundsInScreen(at);
                           String key = word + at.centerX() + "," + at.centerY();
-                          boolean again = key.equals(lastKey);
-                          // same button still there: wait before trying it again
-                          if (again && System.currentTimeMillis() - lastTap < 3000) continue;
-                          // second try on the same button: touch the screen itself
-                          if (again ? touch(node) : tap(node)) {
-                              lastTap = System.currentTimeMillis();
-                              lastKey = key;
-                              return;
-                          }
+                          if (!found.containsKey(key)) found.put(key, node);
+                      }
+                  }
+                  // a button that disappeared is new again next time
+                  tried.keySet().retainAll(found.keySet());
+
+                  long now = SystemClock.uptimeMillis();
+                  if (now - lastTap < 80) return;
+                  for (Map.Entry<String, AccessibilityNodeInfo> e : found.entrySet()) {
+                      long[] t = tried.get(e.getKey());
+                      if (t != null) {
+                          long wait = t[1] == 1 ? 500 : t[1] == 2 ? 1000 : 3000;
+                          if (now - t[0] < wait) continue;
+                      }
+                      // second try on the same button: touch the screen itself
+                      boolean ok = t != null && t[1] == 1 ? touch(e.getValue()) : tap(e.getValue());
+                      if (ok) {
+                          lastTap = now;
+                          tried.put(e.getKey(), new long[] { now, t == null ? 1 : t[1] + 1 });
+                          return;
                       }
                   }
               }
@@ -235,7 +280,7 @@ jobs:
                   Path path = new Path();
                   path.moveTo(r.centerX(), r.centerY());
                   GestureDescription gesture = new GestureDescription.Builder()
-                      .addStroke(new GestureDescription.StrokeDescription(path, 0, 50))
+                      .addStroke(new GestureDescription.StrokeDescription(path, 0, 10))
                       .build();
                   return dispatchGesture(gesture, null, null);
               }
@@ -250,8 +295,16 @@ jobs:
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
           import android.content.pm.ResolveInfo;
+          import android.content.res.ColorStateList;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
           import android.os.Bundle;
           import android.provider.Settings;
+          import android.text.Editable;
+          import android.text.TextWatcher;
+          import android.view.Gravity;
           import android.view.View;
           import android.widget.Button;
           import android.widget.CheckBox;
@@ -266,65 +319,118 @@ jobs:
           import java.util.Comparator;
           import java.util.HashSet;
           import java.util.List;
+          import java.util.Locale;
           import java.util.Set;
 
           public class MainActivity extends Activity {
+              private static final int INDIGO = 0xFF4F46E5, PURPLE = 0xFF9333EA, GREEN = 0xFF16A34A,
+                      ORANGE = 0xFFEA580C, INK = 0xFF1E1B4B, GREY = 0xFF64748B, BG = 0xFFF1F5F9;
               private final List<CheckBox> boxes = new ArrayList<CheckBox>();
+              private SharedPreferences p;
+              private TextView status;
+              private EditText words;
 
               @Override protected void onCreate(Bundle state) {
                   super.onCreate(state);
-                  final SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
-                  LinearLayout layout = new LinearLayout(this);
-                  layout.setOrientation(LinearLayout.VERTICAL);
-                  layout.setPadding(40, 80, 40, 80);
+                  p = getSharedPreferences("cfg", MODE_PRIVATE);
+                  getWindow().setStatusBarColor(INDIGO);
 
+                  LinearLayout page = column();
+                  page.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  page.setPadding(dp(16), dp(16), dp(16), dp(32));
+
+                  LinearLayout header = column();
+                  header.setPadding(dp(20), dp(24), dp(20), dp(24));
+                  header.setBackground(gradient(INDIGO, PURPLE, 24));
+                  header.addView(text("⚡ Auto Tap", 28, Color.WHITE, true));
+                  header.addView(text("ضغط تلقائي سريع على الزراير اللي تختارها", 14, 0xFFE0E7FF, false));
+                  page.addView(header);
+
+                  LinearLayout main = card(page);
                   final Switch on = new Switch(this);
                   on.setText("تشغيل الضغط التلقائي");
+                  on.setTextSize(17);
+                  on.setTextColor(INK);
+                  on.setTypeface(Typeface.DEFAULT_BOLD);
                   on.setChecked(p.getBoolean("on", false));
-                  layout.addView(on);
-
-                  Button access = new Button(this);
-                  access.setText("فتح إعدادات إمكانية الوصول");
+                  on.setThumbTintList(states(GREEN, 0xFFCBD5E1));
+                  on.setTrackTintList(states(0xFF86EFAC, 0xFF94A3B8));
+                  main.addView(on);
+                  status = text("", 14, GREY, false);
+                  status.setPadding(0, dp(12), 0, dp(12));
+                  main.addView(status);
+                  Button access = button("فتح إعدادات إمكانية الوصول", ORANGE, PURPLE);
                   access.setOnClickListener(new View.OnClickListener() {
                       @Override public void onClick(View v) {
                           startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
                       }
                   });
-                  layout.addView(access);
+                  main.addView(access);
 
-                  addLabel(layout, "الكلمات: كل كلمة في سطر، واللي فوق ليها الأولوية");
-                  final EditText words = new EditText(this);
-                  words.setText(p.getString("words", "Always*\nAllow\nCreate\nReview"));
-                  words.setMinLines(4);
-                  layout.addView(words);
+                  LinearLayout list = card(page);
+                  list.addView(text("🎯 الكلمات", 18, INDIGO, true));
+                  list.addView(text("كل كلمة في سطر، واللي فوق ليها الأولوية", 13, GREY, false));
+                  words = new EditText(this);
+                  words.setText(TapService.words(p));
+                  words.setMinLines(5);
+                  words.setTextColor(INK);
+                  words.setTextDirection(View.TEXT_DIRECTION_LTR);
+                  words.setGravity(Gravity.TOP | Gravity.LEFT);
+                  words.setPadding(dp(12), dp(12), dp(12), dp(12));
+                  words.setBackground(gradient(0xFFEEF2FF, 0xFFF5F3FF, 12));
+                  list.addView(words);
 
-                  Button save = new Button(this);
-                  save.setText("حفظ");
-                  layout.addView(save);
-                  addLabel(layout, "البرامج اللي يشتغل جواها:");
+                  LinearLayout appsCard = card(page);
+                  appsCard.addView(text("📱 البرامج اللي يشتغل جواها", 18, PURPLE, true));
+                  final EditText search = new EditText(this);
+                  search.setHint("دور على برنامج...");
+                  search.setSingleLine(true);
+                  appsCard.addView(search);
 
                   final PackageManager pm = getPackageManager();
-                  Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-                  List<ResolveInfo> apps = pm.queryIntentActivities(main, 0);
+                  Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  List<ResolveInfo> apps = pm.queryIntentActivities(launcher, 0);
+                  final Set<String> chosen = p.getStringSet("apps", new HashSet<String>());
                   Collections.sort(apps, new Comparator<ResolveInfo>() {
                       @Override public int compare(ResolveInfo a, ResolveInfo b) {
-                          return a.loadLabel(pm).toString()
-                              .compareToIgnoreCase(b.loadLabel(pm).toString());
+                          // chosen apps first, then by name
+                          boolean x = chosen.contains(a.activityInfo.packageName);
+                          boolean y = chosen.contains(b.activityInfo.packageName);
+                          if (x != y) return x ? -1 : 1;
+                          return a.loadLabel(pm).toString().compareToIgnoreCase(b.loadLabel(pm).toString());
                       }
                   });
-                  Set<String> chosen = p.getStringSet("apps", new HashSet<String>());
                   Set<String> seen = new HashSet<String>();
                   for (ResolveInfo info : apps) {
                       String pkg = info.activityInfo.packageName;
                       if (pkg.equals(getPackageName()) || !seen.add(pkg)) continue;
                       CheckBox box = new CheckBox(this);
                       box.setText(info.loadLabel(pm));
+                      box.setTextColor(INK);
+                      box.setTextSize(15);
                       box.setTag(pkg);
                       box.setChecked(chosen.contains(pkg));
+                      box.setButtonTintList(states(INDIGO, GREY));
+                      box.setPadding(dp(8), dp(10), dp(8), dp(10));
+                      Drawable icon = info.loadIcon(pm);
+                      icon.setBounds(0, 0, dp(32), dp(32));
+                      box.setCompoundDrawablesRelative(null, null, icon, null);
                       boxes.add(box);
-                      layout.addView(box);
+                      appsCard.addView(box);
                   }
+                  search.addTextChangedListener(new TextWatcher() {
+                      @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void afterTextChanged(Editable s) {
+                          String q = s.toString().trim().toLowerCase(Locale.ROOT);
+                          for (CheckBox box : boxes) {
+                              boolean show = box.getText().toString().toLowerCase(Locale.ROOT).contains(q);
+                              box.setVisibility(show ? View.VISIBLE : View.GONE);
+                          }
+                      }
+                  });
 
+                  Button save = button("💾 حفظ", INDIGO, PURPLE);
                   save.setOnClickListener(new View.OnClickListener() {
                       @Override public void onClick(View v) {
                           Set<String> selected = new HashSet<String>();
@@ -334,7 +440,7 @@ jobs:
                           p.edit().putString("words", words.getText().toString())
                               .putStringSet("apps", selected)
                               .putBoolean("on", on.isChecked()).apply();
-                          Toast.makeText(MainActivity.this, "اتحفظ", Toast.LENGTH_SHORT).show();
+                          Toast.makeText(MainActivity.this, "اتحفظ ✅", Toast.LENGTH_SHORT).show();
                       }
                   });
                   on.setOnClickListener(new View.OnClickListener() {
@@ -344,15 +450,80 @@ jobs:
                   });
 
                   ScrollView scroll = new ScrollView(this);
-                  scroll.addView(layout);
-                  setContentView(scroll);
+                  scroll.addView(page);
+                  LinearLayout screen = column();
+                  screen.setBackgroundColor(BG);
+                  screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                  // save button stays visible at the bottom
+                  LinearLayout bar = column();
+                  bar.setPadding(dp(16), dp(8), dp(16), dp(12));
+                  bar.addView(save);
+                  screen.addView(bar);
+                  setContentView(screen);
               }
 
-              private void addLabel(LinearLayout layout, String text) {
-                  TextView label = new TextView(this);
-                  label.setText(text);
-                  label.setPadding(0, 30, 0, 10);
-                  layout.addView(label);
+              @Override protected void onResume() {
+                  super.onResume();
+                  String enabled = Settings.Secure.getString(getContentResolver(),
+                          Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                  boolean ok = enabled != null && enabled.contains(getPackageName() + "/");
+                  status.setText(ok ? "🟢 خدمة إمكانية الوصول شغالة" : "🔴 فعّل Auto Tap من إمكانية الوصول");
+                  status.setTextColor(ok ? GREEN : 0xFFDC2626);
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              private LinearLayout column() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              private LinearLayout card(LinearLayout parent) {
+                  LinearLayout c = column();
+                  c.setPadding(dp(16), dp(16), dp(16), dp(16));
+                  c.setBackground(gradient(Color.WHITE, Color.WHITE, 20));
+                  c.setElevation(dp(2));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                  lp.topMargin = dp(14);
+                  parent.addView(c, lp);
+                  return c;
+              }
+
+              private TextView text(String value, int size, int color, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setText(value);
+                  t.setTextSize(size);
+                  t.setTextColor(color);
+                  if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setPadding(0, dp(2), 0, dp(6));
+                  return t;
+              }
+
+              private Button button(String label, int from, int to) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextSize(16);
+                  b.setTextColor(Color.WHITE);
+                  b.setBackground(gradient(from, to, 14));
+                  b.setPadding(dp(12), dp(12), dp(12), dp(12));
+                  return b;
+              }
+
+              private GradientDrawable gradient(int from, int to, int radius) {
+                  GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                          new int[] { from, to });
+                  g.setCornerRadius(dp(radius));
+                  return g;
+              }
+
+              private ColorStateList states(int checked, int normal) {
+                  return new ColorStateList(
+                          new int[][] { { android.R.attr.state_checked }, {} },
+                          new int[] { checked, normal });
               }
           }
           EOF
