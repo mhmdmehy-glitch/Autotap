@@ -46,7 +46,7 @@ jobs:
                   minSdk 26
                   targetSdk 34
                   versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
-                  versionName '2.0'
+                  versionName '2.1'
               }
           }
           EOF
@@ -140,6 +140,7 @@ jobs:
 
           public class TapService extends AccessibilityService {
               static final String TOP = "Always allowed for this recipient";
+              static final String TOP_SHARE = "Always allow sharing all files and folders with this recipient";
 
               // adds the new top priority line once, keeping the user's own lines
               static String words(SharedPreferences p) {
@@ -149,6 +150,15 @@ jobs:
                           words = TOP + "\n" + words;
                       }
                       p.edit().putString("words", words).putBoolean("v2", true).apply();
+                  }
+                  if (!p.getBoolean("v3", false)) {
+                      // move the sharing line to the very top, without duplicating it
+                      StringBuilder out = new StringBuilder(TOP_SHARE);
+                      for (String line : words.split("\n")) {
+                          if (!line.trim().equalsIgnoreCase(TOP_SHARE)) out.append('\n').append(line);
+                      }
+                      words = out.toString();
+                      p.edit().putString("words", words).putBoolean("v3", true).apply();
                   }
                   return words;
               }
@@ -249,7 +259,8 @@ jobs:
 
               private boolean same(CharSequence text, String word) {
                   if (text == null) return false;
-                  String t = text.toString().trim();
+                  // labels wrapped over two lines still match
+                  String t = text.toString().replaceAll("[\\s\\u00A0]+", " ").trim();
                   if (!word.endsWith("*")) return t.equalsIgnoreCase(word);
                   // "Always*" = any button that starts with this word
                   String start = word.substring(0, word.length() - 1).trim().toLowerCase(java.util.Locale.ROOT);
