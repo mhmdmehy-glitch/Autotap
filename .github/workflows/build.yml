@@ -1,0 +1,303 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Write project files
+        run: |
+          mkdir -p app/src/main/java/com/mohamed/autotap app/src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'AutoTap'
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.mohamed.autotap'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.mohamed.autotap'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application android:label="Auto Tap" android:allowBackup="false"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".TapService" android:exported="true"
+                      android:label="Auto Tap"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/service" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:notificationTimeout="50" />
+          EOF
+
+          cat > app/src/main/java/com/mohamed/autotap/TapService.java <<'EOF'
+          package com.mohamed.autotap;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.SharedPreferences;
+          import android.graphics.Path;
+          import android.graphics.Rect;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import java.util.ArrayList;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Set;
+
+          public class TapService extends AccessibilityService {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private boolean pending = false;
+              private long lastTap = 0;
+
+              private final Runnable scan = new Runnable() {
+                  @Override public void run() {
+                      pending = false;
+                      scanScreen();
+                  }
+              };
+
+              @Override public void onAccessibilityEvent(AccessibilityEvent event) {
+                  if (pending) return;
+                  pending = true;
+                  handler.postDelayed(scan, 300);
+              }
+
+              @Override public void onInterrupt() { }
+
+              private void scanScreen() {
+                  SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
+                  if (!p.getBoolean("on", false)) return;
+                  if (System.currentTimeMillis() - lastTap < 1000) return;
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null || root.getPackageName() == null) return;
+                  Set<String> apps = p.getStringSet("apps", new HashSet<String>());
+                  if (!apps.contains(root.getPackageName().toString())) return;
+
+                  List<AccessibilityNodeInfo> nodes = new ArrayList<AccessibilityNodeInfo>();
+                  collect(root, nodes);
+                  // order of the lines = priority
+                  for (String line : p.getString("words", "").split("\n")) {
+                      String word = line.trim();
+                      if (word.isEmpty()) continue;
+                      for (AccessibilityNodeInfo node : nodes) {
+                          if (matches(node, word) && tap(node)) {
+                              lastTap = System.currentTimeMillis();
+                              return;
+                          }
+                      }
+                  }
+              }
+
+              private void collect(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> out) {
+                  if (node == null || out.size() > 1500) return;
+                  if (node.isVisibleToUser() && !node.isEditable()) out.add(node);
+                  for (int i = 0; i < node.getChildCount(); i++) collect(node.getChild(i), out);
+              }
+
+              private boolean matches(AccessibilityNodeInfo node, String word) {
+                  return same(node.getText(), word) || same(node.getContentDescription(), word);
+              }
+
+              private boolean same(CharSequence text, String word) {
+                  return text != null && text.toString().trim().equalsIgnoreCase(word);
+              }
+
+              private boolean tap(AccessibilityNodeInfo node) {
+                  if (!node.isEnabled()) return false;
+                  AccessibilityNodeInfo target = node;
+                  for (int i = 0; i < 4 && target != null; i++) {
+                      if (target.isClickable()) {
+                          return target.isEnabled()
+                              && target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                      }
+                      target = target.getParent();
+                  }
+                  Rect r = new Rect();
+                  node.getBoundsInScreen(r);
+                  if (r.isEmpty() || r.centerX() < 0 || r.centerY() < 0) return false;
+                  Path path = new Path();
+                  path.moveTo(r.centerX(), r.centerY());
+                  GestureDescription gesture = new GestureDescription.Builder()
+                      .addStroke(new GestureDescription.StrokeDescription(path, 0, 50))
+                      .build();
+                  return dispatchGesture(gesture, null, null);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/mohamed/autotap/MainActivity.java <<'EOF'
+          package com.mohamed.autotap;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Comparator;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Set;
+
+          public class MainActivity extends Activity {
+              private final List<CheckBox> boxes = new ArrayList<CheckBox>();
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  final SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setPadding(40, 80, 40, 80);
+
+                  final Switch on = new Switch(this);
+                  on.setText("تشغيل الضغط التلقائي");
+                  on.setChecked(p.getBoolean("on", false));
+                  layout.addView(on);
+
+                  Button access = new Button(this);
+                  access.setText("فتح إعدادات إمكانية الوصول");
+                  access.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                      }
+                  });
+                  layout.addView(access);
+
+                  addLabel(layout, "الكلمات: كل كلمة في سطر، واللي فوق ليها الأولوية");
+                  final EditText words = new EditText(this);
+                  words.setText(p.getString("words", "Always allow\nAllow\nCreate\nReview"));
+                  words.setMinLines(4);
+                  layout.addView(words);
+
+                  Button save = new Button(this);
+                  save.setText("حفظ");
+                  layout.addView(save);
+                  addLabel(layout, "البرامج اللي يشتغل جواها:");
+
+                  final PackageManager pm = getPackageManager();
+                  Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  List<ResolveInfo> apps = pm.queryIntentActivities(main, 0);
+                  Collections.sort(apps, new Comparator<ResolveInfo>() {
+                      @Override public int compare(ResolveInfo a, ResolveInfo b) {
+                          return a.loadLabel(pm).toString()
+                              .compareToIgnoreCase(b.loadLabel(pm).toString());
+                      }
+                  });
+                  Set<String> chosen = p.getStringSet("apps", new HashSet<String>());
+                  Set<String> seen = new HashSet<String>();
+                  for (ResolveInfo info : apps) {
+                      String pkg = info.activityInfo.packageName;
+                      if (pkg.equals(getPackageName()) || !seen.add(pkg)) continue;
+                      CheckBox box = new CheckBox(this);
+                      box.setText(info.loadLabel(pm));
+                      box.setTag(pkg);
+                      box.setChecked(chosen.contains(pkg));
+                      boxes.add(box);
+                      layout.addView(box);
+                  }
+
+                  save.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          Set<String> selected = new HashSet<String>();
+                          for (CheckBox box : boxes) {
+                              if (box.isChecked()) selected.add((String) box.getTag());
+                          }
+                          p.edit().putString("words", words.getText().toString())
+                              .putStringSet("apps", selected)
+                              .putBoolean("on", on.isChecked()).apply();
+                          Toast.makeText(MainActivity.this, "اتحفظ", Toast.LENGTH_SHORT).show();
+                      }
+                  });
+                  on.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          p.edit().putBoolean("on", on.isChecked()).apply();
+                      }
+                  });
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(layout);
+                  setContentView(scroll);
+              }
+
+              private void addLabel(LinearLayout layout, String text) {
+                  TextView label = new TextView(this);
+                  label.setText(text);
+                  label.setPadding(0, 30, 0, 10);
+                  layout.addView(label);
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoTap-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
