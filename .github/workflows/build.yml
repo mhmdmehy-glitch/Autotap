@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -18,7 +21,7 @@ jobs:
 
       - name: Write project files
         run: |
-          mkdir -p app/src/main/java/com/mohamed/autotap app/src/main/res/xml
+          mkdir -p app/src/main/java/com/mohamed/autotap app/src/main/res/xml app/src/main/res/drawable
 
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -36,7 +39,7 @@ jobs:
                   applicationId 'com.mohamed.autotap'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
+                  versionCode 3
                   versionName '1.0'
               }
           }
@@ -50,7 +53,7 @@ jobs:
                       <category android:name="android.intent.category.LAUNCHER" />
                   </intent>
               </queries>
-              <application android:label="Auto Tap" android:allowBackup="false"
+              <application android:label="Auto Tap" android:icon="@drawable/icon" android:allowBackup="false"
                   android:theme="@android:style/Theme.DeviceDefault.Light">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -69,6 +72,31 @@ jobs:
                   </service>
               </application>
           </manifest>
+          EOF
+
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/icon_bg" />
+              <foreground android:drawable="@drawable/icon_fg" />
+          </adaptive-icon>
+          EOF
+
+          cat > app/src/main/res/drawable/icon_bg.xml <<'EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#1565C0" />
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/icon_fg.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="4"
+                  android:fillColor="#00000000"
+                  android:pathData="M34,46a20,20 0 1,1 40,0a20,20 0 1,1 -40,0" />
+              <path android:fillColor="#FFFFFF"
+                  android:pathData="M50,42 L50,78 L58,70 L64,82 L71,79 L65,67 L76,66 Z" />
+          </vector>
           EOF
 
           cat > app/src/main/res/xml/service.xml <<'EOF'
@@ -100,28 +128,35 @@ jobs:
 
           public class TapService extends AccessibilityService {
               private final Handler handler = new Handler(Looper.getMainLooper());
-              private boolean pending = false;
               private long lastTap = 0;
+              private String lastKey = "";
 
               private final Runnable scan = new Runnable() {
                   @Override public void run() {
-                      pending = false;
                       scanScreen();
+                      // keep looking, even if the app sends no new events
+                      handler.postDelayed(this, 400);
                   }
               };
 
-              @Override public void onAccessibilityEvent(AccessibilityEvent event) {
-                  if (pending) return;
-                  pending = true;
-                  handler.postDelayed(scan, 300);
+              @Override protected void onServiceConnected() {
+                  handler.removeCallbacks(scan);
+                  handler.post(scan);
               }
+
+              @Override public void onDestroy() {
+                  handler.removeCallbacks(scan);
+                  super.onDestroy();
+              }
+
+              @Override public void onAccessibilityEvent(AccessibilityEvent event) { }
 
               @Override public void onInterrupt() { }
 
               private void scanScreen() {
                   SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
                   if (!p.getBoolean("on", false)) return;
-                  if (System.currentTimeMillis() - lastTap < 1000) return;
+                  if (System.currentTimeMillis() - lastTap < 700) return;
                   AccessibilityNodeInfo root = getRootInActiveWindow();
                   if (root == null || root.getPackageName() == null) return;
                   Set<String> apps = p.getStringSet("apps", new HashSet<String>());
@@ -134,8 +169,17 @@ jobs:
                       String word = line.trim();
                       if (word.isEmpty()) continue;
                       for (AccessibilityNodeInfo node : nodes) {
-                          if (matches(node, word) && tap(node)) {
+                          if (!matches(node, word)) continue;
+                          Rect at = new Rect();
+                          node.getBoundsInScreen(at);
+                          String key = word + at.centerX() + "," + at.centerY();
+                          boolean again = key.equals(lastKey);
+                          // same button still there: wait before trying it again
+                          if (again && System.currentTimeMillis() - lastTap < 3000) continue;
+                          // second try on the same button: touch the screen itself
+                          if (again ? touch(node) : tap(node)) {
                               lastTap = System.currentTimeMillis();
+                              lastKey = key;
                               return;
                           }
                       }
@@ -166,6 +210,11 @@ jobs:
                       }
                       target = target.getParent();
                   }
+                  return touch(node);
+              }
+
+              private boolean touch(AccessibilityNodeInfo node) {
+                  if (!node.isEnabled()) return false;
                   Rect r = new Rect();
                   node.getBoundsInScreen(r);
                   if (r.isEmpty() || r.centerX() < 0 || r.centerY() < 0) return false;
@@ -301,3 +350,10 @@ jobs:
         with:
           name: AutoTap-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish download link
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk AutoTap.apk
+          gh release create "v${{ github.run_number }}" AutoTap.apk --repo "${{ github.repository }}" --title "Auto Tap ${{ github.run_number }}" --notes "Auto Tap" --latest
