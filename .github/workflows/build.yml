@@ -466,6 +466,30 @@ jobs:
                   return s.toString();
               }
 
+              /** Busy servers (503/500/429): wait, try again, then move to a backup model. */
+              private String retry(String model, String uri, String type, String prompt, boolean fast) throws Exception {
+                  String[] models = { model, model, "gemini-3.6-flash", "gemini-3.5-flash-lite" };
+                  IOException last = null;
+                  for (int i = 0; i < models.length; i++) {
+                      try {
+                          try { return generate(models[i], uri, type, prompt, fast); }
+                          catch (IOException e) {
+                              if (!fast || !String.valueOf(e.getMessage()).contains("(400)")) throw e;
+                              return generate(models[i], uri, type, prompt, false);
+                          }
+                      } catch (IOException e) {
+                          String why = String.valueOf(e.getMessage());
+                          if (!why.contains("(503)") && !why.contains("(500)") && !why.contains("(429)") && !why.contains("(404)")) throw e;
+                          last = e;
+                          if (i < models.length - 1) {
+                              js("onStatus", "السيرفر زحمة، بحاول تاني (" + (i + 2) + " من " + models.length + ")…");
+                              Thread.sleep(8000);
+                          }
+                      }
+                  }
+                  throw last;
+              }
+
               private void review(final String prompt, final String model, final String tag) {
                   if (!model.matches("[A-Za-z0-9._-]+")) { js("onError", "اسم الموديل غلط"); return; }
                   if (prefs.getString("key", "").isEmpty()) { js("onError", "حط مفتاح Gemini من الإعدادات الأول"); return; }
@@ -494,11 +518,7 @@ jobs:
                               String mt = f != null ? type : null;
                               boolean fast = d > 0 && d <= 180;
                               String out;
-                              try { out = generate(model, uri, mt, prompt, fast); }
-                              catch (IOException e) {
-                                  if (!fast || !String.valueOf(e.getMessage()).contains("(400)")) throw e;
-                                  out = generate(model, uri, mt, prompt, false);
-                              }
+                              out = retry(model, uri, mt, prompt, fast);
                               js("onAI", new JSONObject().put("tag", tag).put("text", out).toString());
                           } catch (Exception e) { js("onError", "الفحص فشل: " + e.getMessage()); }
                           finally {
