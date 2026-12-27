@@ -46,7 +46,7 @@ jobs:
                   minSdk 26
                   targetSdk 34
                   versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
-                  versionName '2.1'
+                  versionName '2.2'
               }
           }
           EOF
@@ -141,6 +141,7 @@ jobs:
           public class TapService extends AccessibilityService {
               static final String TOP = "Always allowed for this recipient";
               static final String TOP_SHARE = "Always allow sharing all files and folders with this recipient";
+              static final String TOP_SITE = "Always allow this site";
 
               // adds the new top priority line once, keeping the user's own lines
               static String words(SharedPreferences p) {
@@ -159,6 +160,19 @@ jobs:
                       }
                       words = out.toString();
                       p.edit().putString("words", words).putBoolean("v3", true).apply();
+                  }
+                  if (!p.getBoolean("v4", false)) {
+                      // put the site line second, without duplicating it
+                      List<String> lines = new ArrayList<String>();
+                      for (String line : words.split("\n")) {
+                          String l = line.trim();
+                          if (!l.isEmpty() && !l.equalsIgnoreCase(TOP_SITE)) lines.add(l);
+                      }
+                      lines.add(Math.min(1, lines.size()), TOP_SITE);
+                      StringBuilder out = new StringBuilder();
+                      for (String l : lines) out.append(out.length() == 0 ? "" : "\n").append(l);
+                      words = out.toString();
+                      p.edit().putString("words", words).putBoolean("v4", true).apply();
                   }
                   return words;
               }
