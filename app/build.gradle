@@ -1,0 +1,13 @@
+plugins { id 'com.android.application' version '8.5.2' }
+android {
+    namespace 'com.mohamed.videocheck'
+    compileSdk 34
+    signingConfigs { debug { storeFile rootProject.file('fixed.keystore') } }
+    defaultConfig {
+        applicationId 'com.mohamed.videocheck'
+        minSdk 26
+        targetSdk 34
+        versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
+        versionName '2.0'
+    }
+}
